@@ -286,6 +286,22 @@ spin() {
 # 去掉粘贴/复制带进来的 \r 与首尾空白，避免 Windows 剪贴板污染后续逻辑
 trim() { local s=${1-}; s=${s%$'\r'}; printf '%s' "$s" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
 
+# 中文输入法开着「全角标点」时，/ 打出来是 ／（U+FF0F）。
+# 两者在等宽终端里几乎一模一样，用户完全看不出区别，但 shell 的 case /* 不认 ——
+# 表现就是「明明打了 /data/nginx，脚本却让我写绝对路径」。
+# 2026-12-14 用户在服务器上连输三次都被拒，只能怀疑脚本坏了。
+# 所以：路径输入一律先转半角，别让人因为输入法去排查脚本。
+# 注意 ~ 的替换要写成 \~，否则赋值语句会把它当成家目录展开。
+base_norm_wide() {
+  local p=${1-}
+  p=${p//／//}      # ／ → /
+  p=${p//＼/\\}     # ＼ → \
+  p=${p//～/\~}     # ～ → ~
+  p=${p//．/.}      # ． → .
+  p=${p//　/ }      # 全角空格 → 半角空格（交给 trim 去掉）
+  printf '%s' "$p"
+}
+
 # ============================================================
 # 安装路径解析
 # ============================================================
@@ -434,7 +450,7 @@ resolve_base() {
   BASE_INSTALLED=0
   BASE_ORPHAN=0
 
-  env_base=$(trim "${NGINX_BASE:-}")
+  env_base=$(trim "$(base_norm_wide "${NGINX_BASE:-}")")
   path_base=$(base_from_path_conf || true)
   svc_base=$(base_from_service || true)
 
@@ -534,7 +550,8 @@ ask_install_path() {
   while true; do
     printf '    安装路径 [%s%s%s]: ' "$C_CYN" "$DEFAULT_BASE" "$C_RST"
     read -r ans || return 0
-    ans=$(trim "${ans-}")
+    # 先转全角标点再 trim：转完可能多出半角空格，正好一起清掉
+    ans=$(trim "$(base_norm_wide "${ans-}")")
     [ -n "$ans" ] || ans=$DEFAULT_BASE
 
     # 允许结尾带斜杠，统一去掉
@@ -548,7 +565,12 @@ ask_install_path() {
     fi
     case "$path" in
       /*) ;;
-      *) printf '    %s✗ 请写绝对路径，例如 /data/nginx%s\n' "$C_RED" "$C_RST"; continue ;;
+      *)
+        # 报错必须把「收到的原文」打出来。只写「请写绝对路径」而用户明明打的是
+        # /data/nginx，等于逼人怀疑脚本坏了 —— 2026-12-14 真实踩过这个坑。
+        printf '    %s✗ 请写绝对路径，收到的是「%s」%s\n' "$C_RED" "$path" "$C_RST"
+        printf '      %s首字符不是半角 /，检查输入法是否开着全角标点%s\n' "$C_DIM" "$C_RST"
+        continue ;;
     esac
     if base_is_too_shallow "$path"; then
       printf '    %s✗ 不能直接用一级目录（%s），请换成 /data/nginx 这类%s\n' \

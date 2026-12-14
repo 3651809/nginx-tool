@@ -53,7 +53,7 @@ bash <(curl -fsSL https://gh-proxy.org/https://github.com/3651809/nginx-tool/blo
 
 其他发行版不是「暂时没测」，而是**套上去会装出半成品**：
 
-- **RHEL 系**：编译依赖叫 `pcre2-devel` / `zlib-devel` / `openssl-devel`，不是 `libpcre2-dev` / `zlib1g-dev` / `libssl-dev`；而且默认开 SELinux，服务按本脚本装在 `/home/nginx` 会被拒绝访问，得额外写 SELinux 策略
+- **RHEL 系**：编译依赖叫 `pcre2-devel` / `zlib-devel` / `openssl-devel`，不是 `libpcre2-dev` / `zlib1g-dev` / `libssl-dev`；而且默认开 SELinux，装在 `/home` 或 `/root` 下会被拒绝访问，得额外写 SELinux 策略（用 `NGINX_BASE=/data/nginx` 这类路径能少踩很多）
 - **Arch / openSUSE**：用 pacman / zypper，包名与 Debian 完全不同
 - **Alpine**：用 musl libc，编译参数与 glibc 系统不通用
 
@@ -65,7 +65,8 @@ bash <(curl -fsSL https://gh-proxy.org/https://github.com/3651809/nginx-tool/blo
     支持范围   Debian 12/13、Ubuntu 20.04 及以上
     当前系统   RHEL 系（CentOS / Rocky / Alma / 麒麟 / openEuler）
     差异说明   编译依赖的包名是 pcre2-devel / zlib-devel / openssl-devel，不是 libpcre2-dev；
-               RHEL 系默认开 SELinux，装到 /home/nginx 会被拒绝访问，需要额外写策略
+               RHEL 系默认开 SELinux，装到 /home 或 /root 下会被拒绝访问，需要额外写策略
+               （用 NGINX_BASE=/data/nginx 这类路径可以少踩很多）
 ```
 
 确实想在别的系统上试：
@@ -171,23 +172,62 @@ SSH 登录后执行 `bash install_nginx.sh`，看到的就是上面这个界面�
 
 ## 装到哪里
 
+默认 `/home/nginx`，**首次安装时会问一次**，直接回车就用默认值：
+
+```
+  ▎ 安装路径
+    nginx 会装在这个目录下（二进制、配置、日志、证书都在里面）
+    以后更新/卸载会自动找回这个位置，不用记住
+
+  直接回车使用默认值
+
+    安装路径 [/home/nginx]: /data/nginx
+  ✓  安装路径 /data/nginx
+```
+
+装了非默认路径也不用记 —— 路径写进 `/etc/nginx-tool.conf`，systemd 单元的
+`ExecStart` 里也有绝对路径，下次 `install` / `repair` / `doctor` / `uninstall`
+会自动找回。带上脚本在任何目录跑都行。
+
+默认路径下的布局：
+
 | 内容 | 路径 |
 |---|---|
-| 编译与运行文件 | `/home/nginx/install` |
-| 主配置 | `/home/nginx/conf/nginx.conf` |
-| 站点配置 | `/home/nginx/conf/conf.d/*.conf` |
-| 日志 | `/home/nginx/logs/{access,error}.log` |
-| 证书 | `/home/nginx/cert/<域名>/` |
-| 配置备份 | `/home/nginx/backup/<时间戳>/`（保留最近 10 份） |
-| 旧二进制 | `/home/nginx/backup/nginx-<版本>.bin`（升级时自动留） |
-| 工具设置 | `/home/nginx/tool.conf`（版本通道 / 镜像源） |
-| 证书工具 | `/home/nginx/acme` |
+| 编译与运行文件 | `<安装路径>/install` |
+| 主配置 | `<安装路径>/conf/nginx.conf` |
+| 站点配置 | `<安装路径>/conf/conf.d/*.conf` |
+| 日志 | `<安装路径>/logs/{access,error}.log` |
+| 证书 | `<安装路径>/cert/<域名>/` |
+| 配置备份 | `<安装路径>/backup/<时间戳>/`（保留最近 10 份） |
+| 旧二进制 | `<安装路径>/backup/nginx-<版本>.bin`（升级时自动留） |
+| 工具设置 | `<安装路径>/tool.conf`（版本通道 / 镜像源） |
+| 证书工具 | `<安装路径>/acme` |
 | systemd 单元 | `/etc/systemd/system/nginx.service` |
 | 日志切割 | `/etc/logrotate.d/nginx-custom` |
 | 内核参数 | `/etc/sysctl.d/99-nginx.conf` |
 | 句柄上限 | `/etc/security/limits.d/nginx.conf` |
+| 路径记录 | `/etc/nginx-tool.conf` |
 
 站点配置放在 `conf.d/*.conf`，**升级脚本不会覆盖它**。想改 `nginx.conf` 本身，用 `FORCE_CONF=1` 显式覆盖，覆盖前会自动备份。
+
+### 路径的三条规矩
+
+1. **必须是绝对路径，至少二级**（`/data/nginx` 可以，`/home`、`/data` 不行）。
+   卸载会 `rm -rf` 安装目录，一级目录的风险不能放过。
+2. **不能含空格、引号、`|` `&` `$` `` ` `` `;` 反斜杠**。
+   配置生成用 `sed` 把路径写进模板，`&` 在 `sed` 里表示「整个匹配内容」，
+   会把路径静默替换成别的东西 —— 比报错难查得多。
+3. **只能有一个安装**。用 `NGINX_BASE` 指定的路径和已装的路径不一致时，
+   脚本会直接报错退出，不会装出第二套（两套会抢 80 端口，后装的永远起不来）：
+
+```
+  ✗ 安装路径不一致，已停止
+
+    已安装（systemd）  /home/nginx
+    指定（NGINX_BASE）  /opt/nginx
+
+  想装到新路径：先 bash install_nginx.sh uninstall 卸掉现有的一套
+```
 
 ---
 
@@ -195,6 +235,7 @@ SSH 登录后执行 `bash install_nginx.sh`，看到的就是上面这个界面�
 
 | 变量 | 作用 |
 |---|---|
+| `NGINX_BASE=/data/nginx` | 安装路径。首次安装会交互询问，回车用 `/home/nginx`；装好后自动记住。自动化场景用这个显式指定 |
 | `NGINX_CHANNEL=stable` | `install` 的目标版本通道：`stable`（默认，跟随官方稳定版）/ `mainline`（主线版）/ 具体版本号如 `1.30.7` |
 | `NGINX_MIRROR=auto` | 源码镜像源：`auto`（默认，测速择优）/ 具体镜像地址 |
 | `BUNDLED_OPENSSL=1` | 源码编译 OpenSSL 1.1.1w，不用系统 OpenSSL 3.x |
@@ -203,7 +244,7 @@ SSH 登录后执行 `bash install_nginx.sh`，看到的就是上面这个界面�
 | `FORCE_YES=1` | `uninstall` 时跳过确认，直接删 |
 | `FORCE_OS=1` | 跳过发行版检查，在未支持的发行版上强行运行（后果自负） |
 
-环境变量优先级高于菜单里存下的 `/home/nginx/tool.conf`。
+环境变量优先级高于菜单里存下的 `tool.conf`。
 
 ```bash
 FORCE_REBUILD=1 bash install_nginx.sh install
@@ -214,7 +255,7 @@ FORCE_YES=1 bash install_nginx.sh uninstall
 
 ## 版本通道
 
-菜单 → 版本通道，选一次就记住，写进 `/home/nginx/tool.conf`：
+菜单 → 版本通道，选一次就记住，写进 `<安装路径>/tool.conf`（默认 `/home/nginx/tool.conf`）：
 
 | 选项 | 行为 |
 |---|---|
@@ -271,7 +312,7 @@ bash install_nginx.sh install
 - 版本不同会先把官方 `CHANGES-<x.y>` 里这个版本的条目打印出来，看清修了什么再往下走
 - 编译期间服务不停（旧二进制改名腾位置，进程继续跑旧 inode），只有最后 `restart` 那一刻切换
 - 换二进制后必须 `restart` 而不是 `reload`：`reload` 只让 master 重读配置，工作进程仍跑旧二进制，版本不会变
-- 新二进制版本校验不过会自动回滚；`restart` 失败会打印回滚命令，旧二进制备份在 `/home/nginx/backup/nginx-<旧版本>.bin`
+- 新二进制版本校验不过会自动回滚；`restart` 失败会打印回滚命令，旧二进制备份在 `<安装路径>/backup/nginx-<旧版本>.bin`
 
 ### 回滚
 
@@ -302,7 +343,7 @@ NGINX_CHANNEL=1.30.7 bash install_nginx.sh install     # 锁定具体版本
 2. 选范围：只签这一个 / 连所有子域名一起签
 3. 选验证方式：HTTP（推荐）或 DNS
 4. HTTP 方式准备验证目录；DNS 方式选服务商填 API key
-5. 签发并装到 `/home/nginx/cert/<域名>/`
+5. 签发并装到 `<安装路径>/cert/<域名>/`
 
 **泛域名按根域名签**：填 `api.example.com` 选「连所有子域名」时，签的是 `example.com` + `*.example.com`，不是 `*.api.example.com`。后者只能盖三级域名，日常用不上。
 
@@ -313,6 +354,9 @@ ssl_certificate     /home/nginx/cert/example.com/fullchain.pem;
 ssl_certificate_key /home/nginx/cert/example.com/privkey.pem;
 ```
 
+上面是默认路径的写法。装了非默认路径的话换成 `<安装路径>/cert/...`，
+证书目录由脚本在生成配置时自动写入，不用手改。
+
 续签：acme.sh 每天 03:00 检查，到期前自动续，续完自动 `systemctl reload nginx`。
 
 ---
@@ -320,7 +364,7 @@ ssl_certificate_key /home/nginx/cert/example.com/privkey.pem;
 ## 常用操作
 
 ```bash
-# 改完配置先测再重载
+# 改完配置先测再重载（路径按实际安装位置，默认 /home/nginx）
 /home/nginx/install/sbin/nginx -t && systemctl reload nginx
 
 # 看日志
@@ -334,7 +378,7 @@ systemctl status nginx
 journalctl -u nginx -n 50
 ```
 
-`reload` 依赖 `/home/nginx/run/nginx.pid`，pid 文件丢了 `reload` 必失败，用「修复」重建即可。
+`reload` 依赖 `<安装路径>/run/nginx.pid`，pid 文件丢了 `reload` 必失败，用「修复」重建即可。
 
 ---
 
@@ -356,11 +400,13 @@ journalctl -u nginx -n 50
 
 菜单 → 卸载，或 `bash install_nginx.sh uninstall`。
 
-会清掉：`/home/nginx` 整个目录、systemd 单元、日志切割 / 内核参数 / 句柄上限配置、acme.sh 的定时任务、`nginx` 系统用户。
+会清掉：整个安装目录（默认 `/home/nginx`，装在其他位置就清那个）、`/etc/nginx-tool.conf` 里的路径记录、systemd 单元、日志切割 / 内核参数 / 句柄上限配置、acme.sh 的定时任务、`nginx` 系统用户。
 
 不动：apt 装的软件包、其它程序、系统防火墙规则。
 
-删除前会把 `conf` / `cert` / `backup` 打包到 `/root/nginx-uninstall-<时间戳>.tar.gz`（权限 600，含私钥），要恢复就解回 `/home/nginx` 再重新安装。
+删除前会把 `conf` / `cert` / `backup` 打包到 `/root/nginx-uninstall-<时间戳>.tar.gz`（权限 600，含私钥），要恢复就解回原安装目录再重新安装。
+
+删除目录前会核对路径：空值、`/`、一级目录（`/home`、`/data` 这类）、以及目录里没有 nginx 二进制的情况，都会拦下并要求二次确认。
 
 ---
 

@@ -37,28 +37,43 @@ BUNDLED_OPENSSL=${BUNDLED_OPENSSL:-0}   # 0=系统 OpenSSL 3.x/zlib  1=源码编
 FORCE_REBUILD=${FORCE_REBUILD:-0}       # 1=install 时强制重新编译
 FORCE_CONF=${FORCE_CONF:-0}             # 1=install/repair 时覆盖已有配置
 
-BASE=/home/nginx
-INSTALL_DIR=$BASE/install
-BUILD_DIR=$BASE/build
-LOGS_DIR=$BASE/logs
-CONF_DIR=$BASE/conf
-CERT_DIR=$BASE/cert
-RUN_DIR=$BASE/run
-CACHE_DIR=$BASE/cache
-BACKUP_DIR=$BASE/backup
-ACME_HOME=$BASE/acme
-ACME_SH=$ACME_HOME/acme.sh
-VHOST_DIR=$CONF_DIR/conf.d
+# ------------------------------------------------------------
+# 安装路径
+# ------------------------------------------------------------
+# 默认 /home/nginx，首次安装时会问一次，直接回车就用它。
+# 装好之后路径记进 /etc/nginx-tool.conf，systemd 单元的 ExecStart 里也有绝对路径。
+# 更新 / 修复 / 卸载靠这两处自动找回安装位置 —— 换过非默认路径也不用记，
+# 带上脚本在任何目录跑都能找到。
+DEFAULT_BASE=/home/nginx
+PATH_CONF=/etc/nginx-tool.conf
+
+# 下面这些都由 resolve_base() → set_dirs() 在运行时填，不要在这里写死：
+# 写死的话，非默认路径安装时所有工具类函数都会指向错的地方。
+BASE=""
+INSTALL_DIR=""
+BUILD_DIR=""
+LOGS_DIR=""
+CONF_DIR=""
+CERT_DIR=""
+RUN_DIR=""
+CACHE_DIR=""
+BACKUP_DIR=""
+ACME_HOME=""
+ACME_SH=""
+VHOST_DIR=""
+NGINX_BIN=""
+TOOL_CONF=""
+
+BASE_INSTALLED=0                        # 1=本机已有安装（resolve_base 判定）
+BASE_ORPHAN=0                           # 1=目录里有二进制但没服务/记录，来源不明
 
 NGINX_USER=nginx
-NGINX_BIN=$INSTALL_DIR/sbin/nginx
 SERVICE_FILE=/etc/systemd/system/nginx.service
 LOGROTATE_FILE=/etc/logrotate.d/nginx-custom
 SYSCTL_FILE=/etc/sysctl.d/99-nginx.conf
 LIMITS_FILE=/etc/security/limits.d/nginx.conf
 MARKER="managed-by: install_nginx.sh"
 CONF_VERSION=3                          # 配置模板版本，升级模板时 +1，安装时自动覆盖旧版
-TOOL_CONF=$BASE/tool.conf               # 菜单里选的版本通道 / 镜像源持久化在这里
 
 FORCE_OS=${FORCE_OS:-0}                 # 1=跳过发行版检查（未支持的发行版强上，后果自负）
 
@@ -270,6 +285,301 @@ spin() {
 
 # 去掉粘贴/复制带进来的 \r 与首尾空白，避免 Windows 剪贴板污染后续逻辑
 trim() { local s=${1-}; s=${s%$'\r'}; printf '%s' "$s" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
+
+# ============================================================
+# 安装路径解析
+# ============================================================
+# BASE 以前是写死的常量，现在首次安装可以自己选。既然能改，每次运行就得
+# 重新「找回」这次该操作哪一份安装 —— 用户不可能记得装在哪。
+#
+# 判定顺序（先到先用）：
+#   1. 环境变量 NGINX_BASE
+#   2. /etc/nginx-tool.conf         —— 安装时写入的固定位置，和 BASE 无关
+#   3. systemd 单元的 ExecStart      —— 指向正在运行的二进制，最能反映实情
+#   4. 都没有 → 视为未安装，交给首次安装流程去问
+#
+# 其中 2 和 3 同时存在但不一致时**直接报错退出**，不猜。
+# 猜错的后果很严重：漏装一套会和现有的一套抢 80 端口，第二个永远起不来，
+# 而且报错要等很久才暴露；卸错一套则是不可逆的。
+
+# 一级目录不允许作为 BASE。卸载里会 rm -rf "$BASE"，
+# 路径万一被解析成 /home 这种，一条命令就能删掉整台机器上所有人的家目录。
+# 真装在一级目录下（如 /nginx）的可能性为零，直接拒绝不误伤。
+base_is_too_shallow() {
+  local p=${1-} rest
+  p=${p%/}
+  rest=${p#/}
+  # 返回 0 = 太浅（拒绝），返回 1 = 可以（至少二级）
+  # 注意这里的方向很容易写反：/home 是「一级」要拒绝，/home/nginx 是「二级」要放行。
+  # 2026-12-11 首次实现时正好写反了，靠单元测试发现
+  case "$rest" in
+    '')   return 0 ;;   # /            → 根目录，拒绝
+    */*)  return 1 ;;   # /home/nginx  → 至少二级，可以
+    *)    return 0 ;;   # /home        → 一级目录，拒绝
+  esac
+}
+
+# 路径合法性：后续有 sed 用 | 作分隔符、大量未加引号的位置，
+# 这些字符会直接破坏脚本行为（& 在 sed 里表示「整个匹配内容」，
+# 路径里带 & 会被静默替换成别的东西，比报错更难查）
+# 刻意写成一条条 if + grep -F：只用 POSIX case 的话要在引号里套转义，
+# 可读性和可维护性都很差，反而不如逐类检查清楚
+base_chars_ok() {
+  local p=${1-}
+  case "$p" in *[[:space:]]*) return 1 ;; esac
+  case "$p" in *'|'*) return 1 ;; esac
+  case "$p" in *'&'*) return 1 ;; esac
+  case "$p" in *'$'*) return 1 ;; esac
+  case "$p" in *';'*) return 1 ;; esac
+  case "$p" in *'"'*) return 1 ;; esac
+  case "$p" in *"'"*) return 1 ;; esac
+  case "$p" in *'\'*) return 1 ;; esac
+  case "$p" in *'`'*) return 1 ;; esac
+  return 0
+}
+
+# 路径在磁盘上能不能用：父目录存在且可写，或者能 mkdir
+base_writable() {
+  local p=${1-} probe
+  if [ -d "$p" ]; then
+    [ -w "$p" ] && return 0
+    return 1
+  fi
+  # 不存在就看最近的已存在祖先是否可写
+  probe=$p
+  while [ -n "$probe" ] && [ "$probe" != "/" ]; do
+    probe=$(dirname -- "$probe")
+    if [ -d "$probe" ]; then
+      [ -w "$probe" ] && return 0
+      return 1
+    fi
+  done
+  return 1
+}
+
+# 从 systemd 单元反查安装路径。
+# ExecStartPre / ExecStart / ExecReload 都是 $NGINX_BIN，
+# 层级是 $BASE/install/sbin/nginx，退三级得到 $BASE。
+base_from_service() {
+  local bin=""
+  [ -f "$SERVICE_FILE" ] || return 1
+
+  bin=$(sed -n 's/^ExecStart=//p' "$SERVICE_FILE" 2>/dev/null | head -1)
+  # unit 里可能写成 "..." 或带前缀 ; 去掉
+  bin=${bin#\"}; bin=${bin%\"}
+  bin=${bin%% *}
+
+  case "$bin" in
+    */install/sbin/nginx) ;;
+    *) return 1 ;;
+  esac
+  printf '%s' "${bin%/install/sbin/nginx}"
+}
+
+# 读 /etc/nginx-tool.conf 里记录的路径
+base_from_path_conf() {
+  local v=""
+  [ -f "$PATH_CONF" ] || return 1
+  v=$(sed -n 's/^BASE=//p' "$PATH_CONF" 2>/dev/null | head -1)
+  v=$(trim "$v")
+  v=${v#\"}; v=${v%\"}
+  v=${v#\'}; v=${v%\'}
+  [ -n "$v" ] || return 1
+  printf '%s' "$v"
+}
+
+# 把 BASE 派生出的一堆路径统一算出来。所有引用 BASE 的地方都依赖它，
+# 所以只允许在 resolve_base 之后调用 —— 提前调会拿到空串，行为全错。
+set_dirs() {
+  INSTALL_DIR=$BASE/install
+  BUILD_DIR=$BASE/build
+  LOGS_DIR=$BASE/logs
+  CONF_DIR=$BASE/conf
+  CERT_DIR=$BASE/cert
+  RUN_DIR=$BASE/run
+  CACHE_DIR=$BASE/cache
+  BACKUP_DIR=$BASE/backup
+  ACME_HOME=$BASE/acme
+  ACME_SH=$ACME_HOME/acme.sh
+  VHOST_DIR=$CONF_DIR/conf.d
+  NGINX_BIN=$INSTALL_DIR/sbin/nginx
+  TOOL_CONF=$BASE/tool.conf
+}
+
+# 输出一条致命的不一致说明后退出。
+# 这里不复用 die，是因为要把两处路径和解决办法一起显示出来。
+base_conflict() {
+  local a_label=$1 a_val=$2 b_label=$3 b_val=$4
+  printf '\n  %s✗ 安装路径不一致，已停止%s\n' "$C_RED" "$C_RST" >&2
+  printf '\n' >&2
+  printf '    %s%s%s  %s\n' "$C_DIM" "$a_label" "$C_RST" "$a_val" >&2
+  printf '    %s%s%s  %s\n' "$C_DIM" "$b_label" "$C_RST" "$b_val" >&2
+  printf '\n' >&2
+  printf '    %s本机只能有一个 nginx 安装。两套同时存在会抢 80 端口，%s\n' "$C_DIM" "$C_RST" >&2
+  printf '    %s后装的永远起不来，而且报错很久以后才暴露。%s\n' "$C_DIM" "$C_RST" >&2
+  printf '\n' >&2
+  printf '    %s想装到新路径：先 bash %s uninstall 卸掉现有的一套%s\n' "$C_DIM" "$0" "$C_RST" >&2
+  printf '    %s想继续用现有的：去掉 NGINX_BASE，或把它改成 %s%s\n' "$C_DIM" "$a_val" "$C_RST" >&2
+  printf '\n' >&2
+  exit 1
+}
+
+# 判定本次操作的路径，结果写进 BASE。
+# 只做判定，不建目录、不写文件 —— 调用方（首次安装）还要先问用户。
+resolve_base() {
+  local env_base path_base svc_base chosen="" src=""
+
+  # 每次判定前先清零，否则连续调用时上一次的结论会残留
+  # （2026-12-11 模拟测试发现：第二次判定会沿用上一次的 ORPHAN 标记）
+  BASE_INSTALLED=0
+  BASE_ORPHAN=0
+
+  env_base=$(trim "${NGINX_BASE:-}")
+  path_base=$(base_from_path_conf || true)
+  svc_base=$(base_from_service || true)
+
+  # 环境变量最优先，但必须和已有安装对齐
+  if [ -n "$env_base" ]; then
+    if [ -n "$svc_base" ] && [ "$env_base" != "$svc_base" ]; then
+      base_conflict "已安装（systemd）" "$svc_base" "指定（NGINX_BASE）" "$env_base"
+    fi
+    if [ -n "$path_base" ] && [ "$env_base" != "$path_base" ]; then
+      base_conflict "已记录（$PATH_CONF）" "$path_base" "指定（NGINX_BASE）" "$env_base"
+    fi
+    chosen=$env_base
+    src="NGINX_BASE"
+  fi
+
+  # 没指定就看记录；记录和 systemd 都要有，且必须一致
+  if [ -z "$chosen" ]; then
+    if [ -n "$path_base" ] && [ -n "$svc_base" ]; then
+      [ "$path_base" = "$svc_base" ] || \
+        base_conflict "已记录（$PATH_CONF）" "$path_base" "systemd 单元" "$svc_base"
+      chosen=$path_base
+      src="记录"
+    elif [ -n "$svc_base" ]; then
+      # 记录丢了但服务还在跑 —— 以服务为准，稍后补写记录
+      chosen=$svc_base
+      src="systemd"
+    elif [ -n "$path_base" ]; then
+      # 有记录但没服务：目录可能还在，也可能用户手动删过 unit
+      chosen=$path_base
+      src="记录（无服务）"
+    fi
+  fi
+
+  # 什么都没找到 —— 全新机器，用默认值，等首次安装去问用户
+  if [ -z "$chosen" ]; then
+    chosen=$DEFAULT_BASE
+    src="默认"
+    BASE_INSTALLED=0
+  elif [ -x "$chosen/install/sbin/nginx" ]; then
+    BASE_INSTALLED=1
+  else
+    BASE_INSTALLED=0
+    # 目录有东西但没二进制：可能是别的程序，也可能装坏了。
+    # 交给 do_install / do_repair 判断，这里只记一笔
+    [ -d "$chosen" ] && BASE_ORPHAN=1 || true
+  fi
+
+  BASE=$chosen
+
+  # 合法性校验放在最后，报错时能带上已经判定出的值
+  base_chars_ok "$BASE" || die "安装路径含非法字符（ | & \\ 空格 引号 \$ \` ; ）：$BASE"
+  case "$BASE" in
+    /*) ;;
+    *) die "安装路径必须是绝对路径：$BASE" ;;
+  esac
+  base_is_too_shallow "$BASE" && die "不能装在一级目录下（$BASE），请用 /data/nginx 这类二级路径"
+  BASE=${BASE%/}
+  [ -n "$BASE" ] || die "安装路径不能为空"
+
+  PATH_SOURCE=$src
+  set_dirs
+}
+
+# 把路径记下来给下次用。固定写在 /etc 下，与 BASE 无关 ——
+# 放 BASE 里就变成「要知道路径才能读路径」，循环了。
+write_path_conf() {
+  mkdir -p "$(dirname "$PATH_CONF")" 2>/dev/null || true
+  cat > "$PATH_CONF" <<EOF
+# managed-by: install_nginx.sh
+# 本文件记录安装路径，供下次 install / repair / doctor / uninstall 找回。
+# 手动改这里之前先确认 systemd 单元的 ExecStart 也一致，否则脚本会拒绝运行。
+BASE="$BASE"
+EOF
+  chmod 644 "$PATH_CONF" 2>/dev/null || true
+}
+
+# 首次安装时问一次路径。直接回车就用默认值。
+# 非交互环境（管道 / CI）跳过提问，返回值交给调用方判断。
+# 设计上的取舍：这里只做「问 + 校验」，不建目录，
+# 用户改主意重跑时不会留下半成品。
+ask_install_path() {
+  local ans path
+
+  if [ ! -t 0 ]; then
+    info "非交互环境，安装路径用 $BASE"
+    return 0
+  fi
+
+  printf '\n'
+  sec "安装路径"
+  info "nginx 会装在这个目录下（二进制、配置、日志、证书都在里面）"
+  info "以后更新/卸载会自动找回这个位置，不用记住"
+  echo
+  printf '  %s直接回车使用默认值%s\n' "$C_DIM" "$C_RST"
+  echo
+
+  while true; do
+    printf '    安装路径 [%s%s%s]: ' "$C_CYN" "$DEFAULT_BASE" "$C_RST"
+    read -r ans || return 0
+    ans=$(trim "${ans-}")
+    [ -n "$ans" ] || ans=$DEFAULT_BASE
+
+    # 允许结尾带斜杠，统一去掉
+    ans=${ans%/}
+    path=${ans/#\~/$HOME}
+
+    if ! base_chars_ok "$path"; then
+      printf '    %s✗ 路径里不能有空格、引号、反引号、美元符、分号、竖线、与号、反斜杠%s\n' \
+        "$C_RED" "$C_RST"
+      continue
+    fi
+    case "$path" in
+      /*) ;;
+      *) printf '    %s✗ 请写绝对路径，例如 /data/nginx%s\n' "$C_RED" "$C_RST"; continue ;;
+    esac
+    if base_is_too_shallow "$path"; then
+      printf '    %s✗ 不能直接用一级目录（%s），请换成 /data/nginx 这类%s\n' \
+        "$C_RED" "$path" "$C_RST"
+      continue
+    fi
+    if ! base_writable "$path"; then
+      printf '    %s✗ 没有写权限：%s%s\n' "$C_RED" "$path" "$C_RST"
+      info "换一个位置，或者先 mkdir -p 并 chown 给 root"
+      continue
+    fi
+
+    # 已存在且非空时提醒一句，避免覆盖别人的目录
+    if [ -d "$path" ] && [ -n "$(ls -A "$path" 2>/dev/null || true)" ]; then
+      printf '    %s! %s 已存在且不为空%s\n' "$C_YEL" "$path" "$C_RST"
+      printf '      确认装在这里请输入 yes（直接回车换一个）: '
+      read -r ans2 || return 0
+      [ "$(trim "${ans2-}")" = "yes" ] || continue
+    fi
+
+    BASE=$path
+    break
+  done
+
+  BASE=${BASE%/}
+  BASE_INSTALLED=0
+  PATH_SOURCE="用户选择"
+  set_dirs
+  echo
+  ok "安装路径 $BASE"
+}
 
 # 终端收尾：正常结束、Ctrl+C、kill 都要把光标和颜色还原，否则终端会变成无光标
 on_exit() {
@@ -485,6 +795,10 @@ usage() {
   说明差异后退出（SELinux、包名、包管理器都不同，硬装只会装出半成品）
 
 环境变量:
+  NGINX_BASE=/data/nginx  安装路径。首次安装会交互询问，直接回车用 /home/nginx。
+                        装好之后路径记在 /etc/nginx-tool.conf，更新/卸载会自动找回，
+                        不用自己记。只有在自动化场景才需要用这个变量显式指定。
+                        和已安装位置不一致时会直接报错退出，不会装出第二套。
   NGINX_CHANNEL=stable  install 的目标版本通道：stable / mainline / 具体版本号（如 1.30.7）
                         默认 stable，每次 install 自动查官方最新稳定版，有新版就升级
   NGINX_MIRROR=auto     源码镜像源：auto 测速择优，或填具体地址（默认 auto）
@@ -494,7 +808,7 @@ usage() {
   FORCE_YES=1         uninstall 时跳过确认，直接删（脚本/自动化用）
   FORCE_OS=1          跳过发行版检查，在未支持的发行版上强行运行（后果自负）
 
-  环境变量优先级高于 /home/nginx/tool.conf（菜单里选过的设置）。
+  环境变量优先级高于 tool.conf（菜单里选过的设置）。
 EOF
 }
 
@@ -735,7 +1049,7 @@ unsupported_os_msg() {
   case " $OS_ID $OS_LIKE " in
     *" rhel "*|*" centos "*|*" fedora "*|*" rocky "*|*" alma "*|*" openeuler "*|*" anolis "*|*" kylin "*)
       fam="RHEL 系（CentOS / Rocky / Alma / 麒麟 / openEuler）"
-      why=$'编译依赖的包名是 pcre2-devel / zlib-devel / openssl-devel，不是 libpcre2-dev；\n    RHEL 系默认开 SELinux，装到 /home/nginx 会被拒绝访问，需要额外写策略'
+      why=$'编译依赖的包名是 pcre2-devel / zlib-devel / openssl-devel，不是 libpcre2-dev；\n    RHEL 系默认开 SELinux，装到 /home 或 /root 下会被拒绝访问，需要额外写策略\n    （用 NGINX_BASE=/data/nginx 这类路径可以少踩很多）'
       ;;
     *" arch "*)   fam="Arch 系";  why="用 pacman，包名与 Debian 完全不同" ;;
     *" alpine "*) fam="Alpine";   why="用 musl libc 和 apk，编译参数与 glibc 系统不通用" ;;
@@ -868,6 +1182,11 @@ setup_dirs() {
   # 进入子目录要求每一级父目录都有 x 位；不给 r 是为了避免列出域名清单
   chmod 711 "$CERT_DIR"
   info "$BASE"
+
+  # 路径记录紧跟着目录一起写：目录建了但记录没写，下次 install 就找不到这套安装，
+  # 会当成全新机器再装一遍。两个动作绑定，减小这个窗口。
+  write_path_conf
+  info "已记录安装路径到 $PATH_CONF"
 }
 
 # 取 URL 的主机名，用于在下载进度里标明命中的是哪个源
@@ -2374,6 +2693,29 @@ do_install() {
   STEP_NO=0
   REBUILT=0
   local order="" u
+
+  # 路径判定要在任何写操作之前 —— 装错地方比装失败难收拾得多
+  resolve_base
+
+  # 首次安装：问一次路径。已装过的直接沿用（更新场景，不能改路径）
+  if [ "$BASE_INSTALLED" = "0" ]; then
+    if [ "$BASE_ORPHAN" = "1" ]; then
+      # 目录存在但没二进制：不当全新机器处理，让用户确认
+      printf '\n'
+      warn "$BASE 已存在，但里面没有 nginx 二进制"
+      info "可能是上次装了一半，也可能这个目录归别的程序用"
+      echo
+      printf '    继续会往这个目录里写文件。确认请输入 yes（回车取消）: '
+      read -r ans_orphan || return 0
+      [ "$(trim "${ans_orphan-}")" = "yes" ] || { info "已取消"; return 0; }
+    fi
+    ask_install_path
+    # 用户可能取消（read 失败），此时 BASE 不该被动过
+    [ -n "$BASE" ] || die "安装路径为空，退出"
+  else
+    info "安装路径 $BASE（沿用现有安装）"
+  fi
+
   setup_apt
   log "确定目标版本"
   resolve_nginx_version
@@ -3011,9 +3353,24 @@ do_uninstall() {
   fi
 
   log "删除数据目录"
-  if [ -z "${BASE:-}" ] || [ "$BASE" = "/" ]; then
-    fail "BASE 变量异常（'${BASE:-}'），拒绝删除"
+  # 路径现在可配置了，卸载里那条 rm -rf 的风险跟着变大。
+  # 除了空值和 /，还要拦一级目录和本脚本自己的默认路径被误解析的情况。
+  if [ -z "${BASE:-}" ]; then
+    fail "BASE 变量为空，拒绝删除"
     return 1
+  fi
+  if [ "$BASE" = "/" ] || base_is_too_shallow "$BASE"; then
+    fail "BASE 路径异常（$BASE），拒绝删除"
+    info "只允许删除二级及以上目录，例如 /data/nginx"
+    return 1
+  fi
+  # 真正 rm 之前再核对一次：这个目录是不是本脚本装的
+  if [ -d "$BASE" ] && [ ! -x "$NGINX_BIN" ]; then
+    warn "$BASE 里没有 nginx 二进制（$NGINX_BIN）"
+    info "这可能不是本脚本的安装目录"
+    echo
+    read -r -p "         确认仍要删除请输入 delete: " ans2 || return 1
+    [ "$(trim "${ans2-}")" = "delete" ] || { info "已跳过"; return 0; }
   fi
   local skip_dir=0
   if [ -d "$BASE" ]; then
@@ -3034,6 +3391,12 @@ do_uninstall() {
     fi
   else
     info "$BASE 不存在，跳过"
+  fi
+
+  # 路径记录必须删。留着的话下次 install 会读到这条，以为已装在这，
+  # 结果装到空目录里；而且和 systemd 单元对不上时会直接报冲突。
+  if [ -f "$PATH_CONF" ]; then
+    rm -f "$PATH_CONF" && ok "已删除路径记录 $PATH_CONF"
   fi
 
   log "删除系统用户"
@@ -3163,6 +3526,10 @@ main() {
     uninstall|status|doctor) ;;
     *) require_supported_os ;;
   esac
+
+  # 先判定这次操作哪一份安装，再读 tool.conf（它就在 BASE 下面）——
+  # 顺序反了会拿默认路径去读，装了非默认路径的机器就读不到自己的配置
+  resolve_base
 
   # 菜单里存过的版本通道 / 镜像源，命令行没指定时生效
   load_tool_conf
